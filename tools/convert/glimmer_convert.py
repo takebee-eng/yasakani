@@ -524,6 +524,7 @@ def body_names_glimmer() -> list:
 
 def layer_keys(i: int) -> set:
     out = {f"{n.replace('.', '__')}__shape" for n in ORDER}
+    out |= {f"{n.replace('.', '__')}__rot_out" for n in ORDER}
     for ck_name, vec_name in SMALL_TENSORS:
         out.add("vec__" + vec_name.replace(".", "__"))
     return out
@@ -540,14 +541,23 @@ def encode_layer_glimmer(L: int, H: dict, state: dict, st: GlimmerLayers, K: int
             Wb = state[name + ".weight"]
             Wp = Wb.to(device="cuda", dtype=torch.float32).contiguous()
             m, n = Wp.shape
-            si, so = (torch.from_numpy(s).cuda() for s in sign_vectors(n, m))
+            # k_proj / v_proj have 2 kv heads x 128 = 256 rows, which is
+            # not a multiple of 512, so the output-side H512 rotation
+            # does not apply.  They are encoded input-side only
+            # (rot_out=None), the same way the qwen4 converter encodes
+            # its small index matrices.  Every other matrix is
+            # two-sided.
+            has_rot_out = (m % 512 == 0)
+            si = torch.from_numpy(sign_vectors(n, m if has_rot_out else 0)[0]).cuda()
+            so = torch.from_numpy(sign_vectors(n, m)[1]).cuda() if has_rot_out else None
             Wr = rotate_weight(Wp, si, so)
             del Wp
             hi0 = rotate_stat(H["HI0"][H["grp"][name]].cuda().float().contiguous(), si).double()
             hi1 = rotate_stat(H["HI1"][name].cuda().float().contiguous(), si).double()
-            ho1 = rotate_stat(H["HO1"][name].cuda().float().contiguous(), so).double()
+            ho1 = rotate_stat(H["HO1"][name].cuda().float().contiguous(), so).double() if has_rot_out else None
             key = name.replace(".", "__")
             save[key + "__shape"] = np.array([m, n], np.int64)
+            save[key + "__rot_out"] = np.array([1 if has_rot_out else 0], np.int64)
             sym, sc, r = encode_body_matrix(Wr, hi0, hi1, ho1, search, table32[K], K, m)
             rec.setdefault(full, {})[str(K)] = r
             save[f"{key}__sym{K}"] = sym
@@ -828,13 +838,15 @@ def assemble_glimmer(work: Path, ckpt: StreamingGlimmerCheckpoint, out_path: Pat
                 z.close()
             z, zL = np.load(CODES / f"layer_{L:02d}.npz"), L
         rows, cols = (int(x) for x in z[key + "__shape"])
+        has_rot_out = bool(z[key + "__rot_out"][0]) if key + "__rot_out" in z.files else (rows % 512 == 0)
         words = pack_warp(z[f"{key}__sym{body_K}"], rows, cols, body_K).astype("<u4")
         stream_off = w.section(words)
         lut_off = w.section(tables[body_K].astype("<u2"))
         scale_off = w.section(z[f"{key}__sc{body_K}"].astype("<u2"))
         tensors.append(dict(
             name=name, role="body", rows=rows, cols=cols, physical_rows=rows, l=STATE_BITS, d=2, t=T, bits=body_K,
-            start="zero", layout="warp", rot_in=rotation(cols // 512, 0), rot_out=rotation(rows // 512, cols),
+            start="zero", layout="warp", rot_in=rotation(cols // 512, 0),
+            rot_out=rotation(rows // 512, cols) if has_rot_out else None,
             lut_off=lut_off, scale_off=scale_off, stream_off=stream_off, stream_bytes=int(words.nbytes),
             rar=None, bias_off=0, proxy=float(rec["body"][name][str(body_K)]["p_in"]), encoder="yskn",
         ))
