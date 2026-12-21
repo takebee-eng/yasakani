@@ -1,5 +1,7 @@
 /build/
 /build_*/
+# ローカルビルド環境ラッパー（マシン固有のパス）。ビルド手順は .clinerules/shared.md §4
+/build_env.cmd
 /tools/convert/native/build/
 __pycache__/
 *.pyc
