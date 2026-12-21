@@ -748,9 +748,13 @@ def convert_body_glimmer(a, ckpt: StreamingGlimmerCheckpoint, log: Log, search, 
 
         segments = 0
         while B > 0:
-            elapsed_min = (time.perf_counter() - t0) / 60.0
-            if (work / "STOP").exists() or (a.max_segments and segments >= a.max_segments) or (a.soft_limit_min > 0 and elapsed_min >= a.soft_limit_min):
-                log.say(f"=== stopping cleanly before layer {B - 1} at {elapsed_min:.1f} min (re-run to continue) ===")
+            # No time limit: the operator runs this unattended, so it
+            # must finish all 13 segments in one invocation.  A
+            # `STOP` file in the work folder still stops cleanly
+            # between segments, and a crash resumes from the last
+            # saved `g_resume.pt`.
+            if (work / "STOP").exists() or (a.max_segments and segments >= a.max_segments):
+                log.say(f"=== stopping cleanly before layer {B - 1} (re-run to continue) ===")
                 return
             s0 = B - SEGMENT
             prefetcher.request(list(range(s0, B)) + list(range(max(0, s0 - SEGMENT), s0)))
@@ -1011,7 +1015,6 @@ def main():
     ap.add_argument("--head-bits", type=int, default=6)
     ap.add_argument("--embedding-bits", type=int, default=6)
     ap.add_argument("--max-segments", type=int, default=0)
-    ap.add_argument("--soft-limit-min", type=float, default=24.0)
     ap.add_argument("--out", default="D:/yasakani-glimmer/glimmer_30b/pack/glimmer_30b_k6.yskn")
     a = ap.parse_args()
 
