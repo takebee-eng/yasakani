@@ -378,7 +378,7 @@ class GlimmerLayers:
         return norm, Wh
 
 
-def normed_embedding(ids: torch.Tensor, emb: torch.Tensor) -> torch.Tensor:
+def normed_embedding(ids: torch.Tensor, emb: torch.Tensor, chunk: int = 8) -> torch.Tensor:
     """MuseGlimmerTextNormedEmbedding: scaleless RMSNorm over the raw row.
 
     Mirrors the model's embed_tokens: `MuseGlimmerTextNormedEmbedding(
@@ -386,13 +386,24 @@ def normed_embedding(ids: torch.Tensor, emb: torch.Tensor) -> torch.Tensor:
     forward is `embed_norm(super().forward(input_ids))` with a scaleless
     MuseGlimmerRMSNorm. The norm is parameter-free, so it can be built
     on the fly and fed the already-loaded weight matrix.
+
+    The lookup is done in `chunk` windows so the whole calibration bank
+    (192 windows x 2048 x 6656) is never materialised on the GPU at
+    once: the weight matrix alone is 5.3 GB and the bank would add
+    ~10.5 GB in bf16, which does not fit alongside a resident Ollama
+    model.  The result stays on CPU, matching the other passes.
     """
     from transformers.models.muse_glimmer.modeling_muse_glimmer import MuseGlimmerTextNormedEmbedding
 
     module = MuseGlimmerTextNormedEmbedding(emb.size(0), HIDDEN, -1, 1e-5).to(emb.device, dtype=emb.dtype)
     module.weight.data = emb
     module.eval()
-    return module(ids.to(emb.device))
+    out = torch.empty(ids.shape[0], ids.shape[1], HIDDEN, dtype=emb.dtype)
+    with torch.no_grad():
+        for r0 in range(0, ids.shape[0], chunk):
+            r1 = min(ids.shape[0], r0 + chunk)
+            out[r0:r1] = module(ids[r0:r1].to(emb.device)).cpu()
+    return out
 
 
 def head_gradients_glimmer(ckpt: StreamingGlimmerCheckpoint, st: GlimmerLayers, final: torch.Tensor):
