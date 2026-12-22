@@ -488,10 +488,11 @@ __global__ void __launch_bounds__(128) glm_attn_part_kernel(
 
   float qv[4];
   {
-    const uint4 qw = *reinterpret_cast<const uint4*>(q16 + ((size_t)m * GLM_NH + hq) * GLM_HD + 4 * lane);
-    const uint16_t* qh = reinterpret_cast<const uint16_t*>(&qw);
+    // HD=128 over 32 lanes = 4 elements/lane; element-wise loads, since
+    // 4*lane is 4-byte aligned but not necessarily 8-byte aligned.
+    const uint16_t* base = q16 + ((size_t)m * GLM_NH + hq) * GLM_HD + 4 * lane;
     #pragma unroll
-    for (int u = 0; u < 4; ++u) qv[u] = glm_bf2f(qh[u]);
+    for (int u = 0; u < 4; ++u) qv[u] = glm_bf2f(base[u]);
   }
 
   float mx = -INFINITY, l = 0.f, o[4] = {};
@@ -503,23 +504,31 @@ __global__ void __launch_bounds__(128) glm_attn_part_kernel(
       const int k_end = min(pos0, (b + 1) << 5);
       for (int kb = k_start; kb < k_end; kb += TILE) {
         const int cnt = min(TILE, k_end - kb);
-        for (int i = threadIdx.x; i < cnt * 16; i += 128) {
-          const int r = i >> 4, c = i & 15;
+        // 32 chunks of 4 elements = the full GLM_HD=128 row.
+        for (int i = threadIdx.x; i < cnt * 32; i += 128) {
+          const int r = i >> 5, c = i & 31;
           const int k_abs = kb + r;
           const int slot = FULL ? k_abs : (k_abs & (GLM_KV_RING - 1));
           const size_t src = ((size_t)hk * (FULL ? (size_t)max_ctx : (size_t)GLM_KV_RING) + slot) * GLM_HD + c * 4;
-          *reinterpret_cast<uint4*>(&s_k[r][c * 4]) = *reinterpret_cast<const uint4*>(kc + src);
-          *reinterpret_cast<uint4*>(&s_v[r][c * 4]) = *reinterpret_cast<const uint4*>(vc + src);
+          // Element-wise: c*4 is 4-byte aligned, not 8, so a uint4 store at
+          // an odd c would misalign. (HD=128, not gemma4's 256.)
+          #pragma unroll
+          for (int j = 0; j < 4; ++j) {
+            s_k[r][c * 4 + j] = kc[src + j];
+            s_v[r][c * 4 + j] = vc[src + j];
+          }
         }
         __syncthreads();
         for (int r = 0; r < cnt; ++r) {
           const int k_abs = kb + r;
           if (!FULL && qpos - k_abs >= GLM_SW) continue;
-          const uint4 kw = *reinterpret_cast<const uint4*>(&s_k[r][4 * lane]);
-          const uint16_t* kh = reinterpret_cast<const uint16_t*>(&kw);
-          float sc = 0.f;
+          float kv[4], vv[4];
           #pragma unroll
-          for (int u = 0; u < 4; ++u) sc = fmaf(qv[u], glm_bf2f(kh[u]), sc);
+          for (int u = 0; u < 4; ++u) {
+            kv[u] = glm_bf2f(s_k[r][4 * lane + u]);
+            vv[u] = glm_bf2f(s_v[r][4 * lane + u]);
+          }
+          float sc = fmaf(qv[0], kv[0], fmaf(qv[1], kv[1], fmaf(qv[2], kv[2], qv[3] * kv[3])));
           #pragma unroll
           for (int of = 16; of; of >>= 1) sc += __shfl_xor_sync(0xffffffffu, sc, of);
           sc *= 0.08838834764831843f;  // 1/sqrt(128)
@@ -527,10 +536,8 @@ __global__ void __launch_bounds__(128) glm_attn_part_kernel(
           const float c_old = (mx == -INFINITY) ? 0.f : __expf(mx - mn);
           const float e_new = __expf(sc - mn);
           l = fmaf(l, c_old, e_new);
-          const uint4 vw = *reinterpret_cast<const uint4*>(&s_v[r][4 * lane]);
-          const uint16_t* vh = reinterpret_cast<const uint16_t*>(&vw);
           #pragma unroll
-          for (int u = 0; u < 4; ++u) o[u] = fmaf(o[u], c_old, e_new * glm_bf2f(vh[u]));
+          for (int u = 0; u < 4; ++u) o[u] = fmaf(o[u], c_old, e_new * vv[u]);
           mx = mn;
         }
         __syncthreads();
@@ -544,13 +551,19 @@ __global__ void __launch_bounds__(128) glm_attn_part_kernel(
       if ((bc & (GLM_SPLITS - 1)) != sp) continue;
       for (int jb = 0; jb < M; jb += TILE) {
         const int cnt = min(TILE, M - jb);
-        for (int i = threadIdx.x; i < cnt * 16; i += 128) {
-          const int r = i >> 4, c = i & 15;
+        // 32 chunks of 4 elements = the full GLM_HD=128 row.
+        for (int i = threadIdx.x; i < cnt * 32; i += 128) {
+          const int r = i >> 5, c = i & 31;
           const int k_abs = pos0 + jb + r;
           const int slot = FULL ? k_abs : (k_abs & (GLM_KV_RING - 1));
           const size_t src = ((size_t)hk * (FULL ? (size_t)max_ctx : (size_t)GLM_KV_RING) + slot) * GLM_HD + c * 4;
-          *reinterpret_cast<uint4*>(&s_k[r][c * 4]) = *reinterpret_cast<const uint4*>(kc + src);
-          *reinterpret_cast<uint4*>(&s_v[r][c * 4]) = *reinterpret_cast<const uint4*>(vc + src);
+          // Element-wise: c*4 is 4-byte aligned, not 8, so a uint4 store at
+          // an odd c would misalign. (HD=128, not gemma4's 256.)
+          #pragma unroll
+          for (int j = 0; j < 4; ++j) {
+            s_k[r][c * 4 + j] = kc[src + j];
+            s_v[r][c * 4 + j] = vc[src + j];
+          }
         }
         __syncthreads();
         for (int r = 0; r < cnt; ++r) {
@@ -558,11 +571,13 @@ __global__ void __launch_bounds__(128) glm_attn_part_kernel(
           if (((pos0 + j) >> 5) != bc) continue;
           if (j > m) continue;
           if (!FULL && qpos - (pos0 + j) >= GLM_SW) continue;
-          const uint4 kw = *reinterpret_cast<const uint4*>(&s_k[r][4 * lane]);
-          const uint16_t* kh = reinterpret_cast<const uint16_t*>(&kw);
-          float sc = 0.f;
+          float kv[4], vv[4];
           #pragma unroll
-          for (int u = 0; u < 4; ++u) sc = fmaf(qv[u], glm_bf2f(kh[u]), sc);
+          for (int u = 0; u < 4; ++u) {
+            kv[u] = glm_bf2f(s_k[r][4 * lane + u]);
+            vv[u] = glm_bf2f(s_v[r][4 * lane + u]);
+          }
+          float sc = fmaf(qv[0], kv[0], fmaf(qv[1], kv[1], fmaf(qv[2], kv[2], qv[3] * kv[3])));
           #pragma unroll
           for (int of = 16; of; of >>= 1) sc += __shfl_xor_sync(0xffffffffu, sc, of);
           sc *= 0.08838834764831843f;  // 1/sqrt(128)
@@ -570,10 +585,8 @@ __global__ void __launch_bounds__(128) glm_attn_part_kernel(
           const float c_old = (mx == -INFINITY) ? 0.f : __expf(mx - mn);
           const float e_new = __expf(sc - mn);
           l = fmaf(l, c_old, e_new);
-          const uint4 vw = *reinterpret_cast<const uint4*>(&s_v[r][4 * lane]);
-          const uint16_t* vh = reinterpret_cast<const uint16_t*>(&vw);
           #pragma unroll
-          for (int u = 0; u < 4; ++u) o[u] = fmaf(o[u], c_old, e_new * glm_bf2f(vh[u]));
+          for (int u = 0; u < 4; ++u) o[u] = fmaf(o[u], c_old, e_new * vv[u]);
           mx = mn;
         }
         __syncthreads();

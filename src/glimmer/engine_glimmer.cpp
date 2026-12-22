@@ -231,6 +231,9 @@ EngineGlimmer::EngineGlimmer(const std::string& path, int max_ctx, int flags) : 
   size_t kv_bytes = 0;
   uint16_t* sl_kv_pool = nullptr;
   if (n_sliding_ > 0) {
+    // sl_stride covers one ring (GLM_KV heads x GLM_KV_RING slots x GLM_HD).
+    // Each sliding layer owns two such rings (K and V), addressed by
+    // (2*sl_idx) and (2*sl_idx+1) rings.
     const size_t sl_bytes = (size_t)n_sliding_ * 2 * sl_stride * sizeof(uint16_t);
     sl_kv_pool = dz_glm<uint16_t>(sl_bytes);
     kv_bytes += sl_bytes;
@@ -339,6 +342,14 @@ EngineGlimmer::EngineGlimmer(const std::string& path, int max_ctx, int flags) : 
     max_co_m_ = std::max(0, std::min(Pmax_, (m_.sm_count * eff_blk) / GLM_NBLK));
 #endif
   }
+  // Debug escape hatch: YSKN_GLM_NO13 forces the single-CTA row fallback for
+  // every 13-CTA norm kernel, so a fault in the cross-CTA barrier is told apart
+  // from a fault in the GEMV / post kernels (debug only; default unchanged).
+  if (const char* e = std::getenv("YSKN_GLM_NO13")) {
+    if (e[0] == '1') max_co_m_ = 0;
+  }
+  std::fprintf(stderr, "[glimmer] max_co_m_=%d (13-CTA norm kernels %s for M=%d)\n", max_co_m_,
+               max_co_m_ > 0 ? "enabled" : "disabled", Mmax_);
   norm_ss_ = dz_glm<float>((size_t)M * 32 * sizeof(float));
   norm_cnt_ = dz_glm<unsigned>((size_t)M * sizeof(unsigned));
   norm_ep_ = dz_glm<unsigned>((size_t)M * sizeof(unsigned));
@@ -348,9 +359,19 @@ EngineGlimmer::EngineGlimmer(const std::string& path, int max_ctx, int flags) : 
   alpha_ = dz_glm<float>((size_t)M * (F_ / 512) * 4);
   q16_ = dz_glm<uint16_t>((size_t)M * GLM_NH * GLM_HD * 2);
 
-  pm_ = dz_glm<float>((size_t)Mmax_ * GLM_SPLITS * GLM_NH * 4);
-  pl_ = dz_glm<float>((size_t)Mmax_ * GLM_SPLITS * GLM_NH * 4);
-  pacc_ = dz_glm<float>((size_t)Mmax_ * GLM_SPLITS * GLM_NH * GLM_HD * 4);
+  // Attention partials are indexed [Mmax, GLM_SPLITS, GLM_NH, (GLM_HD)].
+  // dz_glm takes a byte size (see h_/qx_ above), so each entry costs 4 bytes.
+  const size_t pm_bytes = (size_t)Mmax_ * GLM_SPLITS * GLM_NH * sizeof(float);
+  const size_t pacc_bytes = (size_t)Mmax_ * GLM_SPLITS * GLM_NH * GLM_HD * sizeof(float);
+  pm_ = dz_glm<float>(pm_bytes);
+  pl_ = dz_glm<float>(pm_bytes);
+  pacc_ = dz_glm<float>(pacc_bytes);
+  if (const char* de = std::getenv("YSKN_GLM_DEBUG"); de && de[0] != '\0' && de[0] != '0' && std::atoi(de) >= 2) {
+    std::fprintf(stderr, "[glimmer][dbg] partials: pm_bytes=%zu pacc_bytes=%zu pm=%p pl=%p pacc=%p pm->pl=%zd pl->pacc=%zd\n",
+                 pm_bytes, pacc_bytes, (const void*)pm_, (const void*)pl_, (const void*)pacc_,
+                 (const char*)pl_ - (const char*)pm_, (const char*)pacc_ - (const char*)pl_);
+    std::fflush(stderr);
+  }
 
   inv_freq_ = dz_glm<float>(64 * 4);
   launch_glm_init_rope(inv_freq_, rope_theta_, st_);
@@ -539,7 +560,9 @@ int EngineGlimmer::xw_pick(const GemvLaunch& P, int cols_per_cta, int slots) {
   return best;
 }
 
-void EngineGlimmer::gemv_xsm(std::initializer_list<DevTensor*> ts, int M) {
+void EngineGlimmer::gemv_xsm(std::initializer_list<DevTensor*> ts, int M, const char* dbg_name) {
+  if (dbg_name && dbg_stage_global_ >= 3)
+    std::fprintf(stderr, "[glimmer][dbg] gemv_xsm %s M=%d\n", dbg_name, M);
   const int in_cols = (*ts.begin())->dev.Kc;
   // Width-invariant exact-sum execution: M <= 16 uses launch_lnord,
   // M = 17..64 uses launch_lnord_xw on Volta/AMD HIP and launch_pfa_xw on Ampere+.
@@ -618,36 +641,78 @@ void EngineGlimmer::pass_body(int M, bool advance, int head_mode, bool topk, boo
   launch_glm_embed_ln1_a8(emb_codes_, emb_K_, emb_lut_, emb_sc_, emb_sg_, d_toks_, M, h_,
                           L_[0].ln1, eps_, L_[0].q.signs_in, qx_, alpha_,
                           norm_ss_, norm_cnt_, norm_ep_, max_co_m_, st_);
-
+  const char* dbg_env = std::getenv("YSKN_GLM_DEBUG");
+  const bool dbg = (dbg_env != nullptr) && dbg_env[0] != '\0' && dbg_env[0] != '0';
+  // Stage granularity: 0 = every 4th layer, 1 = every layer, 2 = every stage
+  // of layer 0 (embed / qkv gemv / q_post / kv_post / attn / gate gemv / comb /
+  // o gemv / post_attn / gate-up gemv / silu / down gemv / post_mlp), 3 = also name GEMVs.
+  const int dbg_stage = dbg_env ? std::atoi(dbg_env) : 0;
+  dbg_stage_global_ = dbg_stage;
+  auto dbg_sync = [&](const char* what) {
+    if (!dbg) return;
+    cudaStreamCaptureStatus cap;
+    if (cudaStreamIsCapturing(st_, &cap) != cudaSuccess || cap == cudaStreamCaptureStatusActive)
+      return;  // stream sync is forbidden during graph capture
+    cudaError_t st = cudaStreamSynchronize(st_);
+    std::fprintf(stderr, "[glimmer][dbg] %s (sync=%d %s)\n", what, (int)st,
+                 cudaGetErrorString(st));
+    std::fflush(stderr);
+  };
+  dbg_sync("pass_body start");
+  if (dbg) std::fprintf(stderr, "[glimmer][dbg] pass_body M=%d head_mode=%d stage=%d\n", M, head_mode, dbg_stage);
   for (int l = 0; l < nlayers_; ++l) {
+    if (dbg && (dbg_stage >= 1 && (l == 0 || l % 4 == 0 || l == nlayers_ - 1)))
+      dbg_sync(("layer " + std::to_string(l) + "/" + std::to_string(nlayers_)).c_str());
     GLMLayer& Y = L_[l];
     // q/k/v and the attention gate share the post-input_layernorm A8 input.
     // GemvLaunch holds at most 3 segments, so gate goes in a second GEMV.
-    gemv_xsm({&Y.q, &Y.k, &Y.v}, M);
+    gemv_xsm({&Y.q, &Y.k, &Y.v}, M, "qkv");
+    if (dbg_stage >= 2 && l == 0) dbg_sync("L0 after qkv gemv");
     launch_glm_q_post(reinterpret_cast<long long*>(Y.q.part), us_, Y.q.tau, Y.q.signs_out,
                       eps_, qk_scale_, inv_freq_, Y.rope ? 1 : 0, d_pos_, M, q16_, st_);
+    if (dbg_stage >= 2 && l == 0) dbg_sync("L0 after q_post");
     launch_glm_kv_post(reinterpret_cast<long long*>(Y.k.part), reinterpret_cast<long long*>(Y.v.part),
                        us_, Y.k.tau, Y.v.tau, eps_, inv_freq_, Y.rope ? 1 : 0, d_pos_, M,
                        Y.full ? 0 : 1, max_ctx_, Y.full ? Y.kf : Y.kc, Y.full ? Y.vf : Y.vc, st_);
+    if (dbg_stage >= 2 && l == 0) {
+      const size_t sl_stride = (size_t)GLM_KV * GLM_KV_RING * GLM_HD;
+      std::fprintf(stderr, "[glimmer][dbg] L0 kv_post wrote ring slots 0..%d, kc=%p vc=%p q16=%p pm=%p pl=%p pacc=%p\n",
+                   M - 1, (const void*)Y.kc, (const void*)Y.vc, (const void*)q16_,
+                   (const void*)pm_, (const void*)pl_, (const void*)pacc_);
+      std::fprintf(stderr, "[glimmer][dbg]   sl_stride=%zu kc->vc diff=%zd\n", sl_stride,
+                   (const char*)Y.vc - (const char*)Y.kc);
+    }
+    if (dbg_stage >= 2 && l == 0) dbg_sync("L0 after kv_post");
+    if (dbg_stage >= 2 && l == 0)
+      std::fprintf(stderr, "[glimmer][dbg] L0 attn: full=%d kc=%p vc=%p kf=%p vf=%p q16=%p pm=%p pl=%p pacc=%p\n",
+                   (int)Y.full, (const void*)Y.kc, (const void*)Y.vc, (const void*)Y.kf, (const void*)Y.vf,
+                   (const void*)q16_, (const void*)pm_, (const void*)pl_, (const void*)pacc_);
     if (Y.full) {
       launch_glm_attn_full(q16_, Y.kf, Y.vf, d_pos_, M, max_ctx_, pm_, pl_, pacc_, st_);
     } else {
       launch_glm_attn_sl(q16_, Y.kc, Y.vc, d_pos_, M, pm_, pl_, pacc_, st_);
     }
-    gemv_xsm({&Y.sgate}, M);
+    if (dbg_stage >= 2 && l == 0) dbg_sync("L0 after attn");
+    gemv_xsm({&Y.sgate}, M, "sgate");
     launch_glm_attn_comb_gate_a8(reinterpret_cast<long long*>(Y.sgate.part), us_, Y.sgate.tau, Y.sgate.signs_out,
                                  pm_, pl_, pacc_, GLM_SPLITS, Y.o.signs_in, qx_, alpha_, M, st_);
+    if (dbg_stage >= 2 && l == 0) dbg_sync("L0 after attn_comb_gate");
 
-    gemv_xsm({&Y.o}, M);
+    gemv_xsm({&Y.o}, M, "o");
+    if (dbg_stage >= 2 && l == 0) dbg_sync("L0 after o gemv");
     launch_glm_post_attn_pre_mlp_a8(reinterpret_cast<long long*>(Y.o.part), us_, Y.o.tau, Y.o.signs_out,
                                     h_, Y.post_attn_ln, Y.pre_ffn_ln, post_eps_, eps_, Y.gate.signs_in, qx_, alpha_,
                                     norm_ss_, norm_cnt_, norm_ep_, max_co_m_, M, st_);
+    if (dbg_stage >= 2 && l == 0) dbg_sync("L0 after post_attn_pre_mlp");
 
-    gemv_xsm({&Y.gate, &Y.up}, M);
+    gemv_xsm({&Y.gate, &Y.up}, M, "gate_up");
+    if (dbg_stage >= 2 && l == 0) dbg_sync("L0 after gate/up gemv");
     launch_glm_silu_mul_a8(reinterpret_cast<long long*>(Y.gate.part), reinterpret_cast<long long*>(Y.up.part),
                            us_, Y.gate.tau, Y.up.tau, Y.gate.signs_out, Y.up.signs_out, Y.down.signs_in, qx_, alpha_, M, st_);
+    if (dbg_stage >= 2 && l == 0) dbg_sync("L0 after silu_mul");
 
-    gemv_xsm({&Y.down}, M);
+    gemv_xsm({&Y.down}, M, "down");
+    if (dbg_stage >= 2 && l == 0) dbg_sync("L0 after down gemv");
     const uint16_t* next_ln = (l + 1 < nlayers_) ? L_[l + 1].ln1 : nullptr;
     const int8_t* sg_next = (l + 1 < nlayers_) ? L_[l + 1].q.signs_in : head_.signs_in;
     launch_glm_post_mlp_next_ln_a8(reinterpret_cast<long long*>(Y.down.part), us_, Y.down.tau, Y.down.signs_out,
@@ -658,6 +723,7 @@ void EngineGlimmer::pass_body(int M, bool advance, int head_mode, bool topk, boo
   if (head_mode != GLM_HEAD_NONE) {
     launch_glm_final_norm_a8(h_, fnorm_, eps_, head_.signs_in, qx_, alpha_,
                              norm_ss_, norm_cnt_, norm_ep_, max_co_m_, M, st_);
+    dbg_sync("after final_norm");
   }
 
   g_pdl_rows = std::min(M, HM_);

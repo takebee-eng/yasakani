@@ -86,7 +86,7 @@ class EngineGlimmer {
  private:
   DevTensor up(const std::string& name, int force_workers = 0);
   uint16_t* vec(const std::string& name, size_t n);
-  void gemv_xsm(std::initializer_list<DevTensor*> ts, int M);
+  void gemv_xsm(std::initializer_list<DevTensor*> ts, int M, const char* dbg_name = nullptr);
   int  xw_pick(const GemvLaunch& P, int cols_per_cta, int slots);
   void pass_body(int M, bool advance, int head_mode, bool topk, bool nll);
   void run_pass(int M, bool advance, int head_mode, bool topk, bool nll, bool use_graph);
@@ -139,6 +139,8 @@ class EngineGlimmer {
   bool suppress_on_ = false;
   uint8_t* suppressed_ = nullptr;
 
+  // Debug: YSKN_GLM_DEBUG level (>=2 syncs around layer 0 stages; >=3 adds gemv names).
+  int dbg_stage_global_ = 0;
   // Multi-CTA norm barrier & exact-wide K-split cache
   int max_co_m_ = 64;
   float* norm_ss_ = nullptr;
