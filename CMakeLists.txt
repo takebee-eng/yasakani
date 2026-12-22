@@ -9,6 +9,7 @@ option(YSKN_INK2_HOST_ONLY "Build Windows CPU-only Inkling-2 host emulator libra
 option(YSKN_BUILD_SANITIZER_TESTS "Build CPU-only ASan/LSan lifecycle fault-injection tests (no libcudart)" OFF)
 option(YSKN_WITH_QWEN4 "Build the Qwen4-35B-A3B engine library (yskn_qwen4.dll / libyskn_qwen4.so)" OFF)
 option(YSKN_BUILD_INK2 "Build unified cuBLAS-free Inkling-2 library (yskn_inkling2.dll / libyskn_inkling2.so)" OFF)
+option(YSKN_WITH_GLM "Build the Muse Glimmer 1.5 30B engine library (yskn_glimmer.dll / libyskn_glimmer.so)" OFF)
 option(YSKN_HIP_INK2 "Build standalone Inkling-2 library (libyskn_inkling2.so) with AMD ROCm HIP when YSKN_HIP=ON" OFF)
 option(YSKN_WITH_INK2 "Retired legacy option (Inkling-2 is now unified in the cuBLAS-free yskn_inkling2 target)" OFF)
 if(YSKN_WITH_INK2)
@@ -467,6 +468,51 @@ if(YSKN_WITH_QWEN4)
   endif()
 endif()
 endif() # NOT YSKN_INK2_HOST_ONLY AND NOT _yskn_sanitizer_only
+
+# Muse Glimmer 1.5 30B engine library (`yskn_glimmer.dll` / `libyskn_glimmer.so`).
+# Independent of `yskn`: registers "glimmer" with yskn::register_v2_engine_factory via
+# src/v2/v2_capi.cpp built with YSKN_V2_EXTERNAL_ONLY. NVIDIA CUDA only.
+if(YSKN_WITH_GLM)
+  if(YSKN_HIP OR YSKN_INK2_HOST_ONLY)
+    message(FATAL_ERROR "YSKN_WITH_GLM requires the NVIDIA CUDA build (YSKN_HIP=OFF, YSKN_INK2_HOST_ONLY=OFF).")
+  endif()
+  add_library(yskn_glimmer SHARED
+    src/glimmer/engine_glimmer.cpp
+    src/glimmer/glimmer_kernels.cu
+    src/glimmer/glimmer_v2_adapter.cpp
+    src/v2/v2_capi.cpp
+    src/core/gpu_caps.cu
+    src/gpu_caps.cu
+    src/lnord.cu
+    src/pfa.cu
+    src/misc_kernels.cu
+    src/repack.cu
+    src/q35_sample.cu
+    src/devmem.cpp
+    src/loader.cpp
+  )
+  target_compile_definitions(yskn_glimmer PRIVATE YSKN_GLM_BUILD YSKN_V2_BUILD YSKN_V2_EXTERNAL_ONLY NOMINMAX _CRT_SECURE_NO_WARNINGS)
+  target_include_directories(yskn_glimmer PRIVATE src include third_party)
+  set_target_properties(yskn_glimmer PROPERTIES
+    LIBRARY_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/bin
+    LIBRARY_OUTPUT_DIRECTORY_RELEASE ${CMAKE_BINARY_DIR}/bin
+    RUNTIME_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/bin
+    RUNTIME_OUTPUT_DIRECTORY_RELEASE ${CMAKE_BINARY_DIR}/bin
+  )
+  if(MSVC)
+    target_compile_options(yskn_glimmer PRIVATE
+      $<$<COMPILE_LANGUAGE:CXX>:/utf-8;/O2;/bigobj;/EHsc;/fp:precise;/wd4996;/d1trimfile:${CMAKE_SOURCE_DIR}/>
+      $<$<COMPILE_LANGUAGE:CUDA>:-O3;--fmad=false;-Xcompiler=/utf-8;-Xcompiler=/bigobj;-Xcompiler=/wd4996;-Xcompiler=/wd4819;-Xcompiler=/Zc:preprocessor;-Xcompiler=/d1trimfile:${CMAKE_SOURCE_DIR}/>)
+    target_link_libraries(yskn_glimmer PRIVATE CUDA::cudart_static)
+    target_link_options(yskn_glimmer PRIVATE /NODEFAULTLIB:LIBCMT)
+  else()
+    target_compile_options(yskn_glimmer PRIVATE
+      $<$<COMPILE_LANGUAGE:CXX>:-O2;-fvisibility=hidden;-ffp-contract=off;-Wno-unused-result>
+      $<$<COMPILE_LANGUAGE:CUDA>:-O3;--fmad=false;-Xcompiler=-fvisibility=hidden>)
+    target_link_libraries(yskn_glimmer PRIVATE CUDA::cudart_static pthread dl rt)
+  endif()
+  message(STATUS "yskn_glimmer: NVIDIA CUDA ${CUDAToolkit_VERSION} build (archs=${CMAKE_CUDA_ARCHITECTURES})")
+endif()
 
 # Unified cuBLAS-free Inkling-2 engine library (`yskn_inkling2.dll` / `libyskn_inkling2.so` / `yskn_inkling2_host.dll`).
 # Supports NVIDIA CUDA (-DYSKN_BUILD_INK2=ON), AMD ROCm HIP (-DYSKN_HIP=ON -DYSKN_HIP_INK2=ON or -DYSKN_BUILD_INK2=ON),
